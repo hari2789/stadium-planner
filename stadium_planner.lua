@@ -2036,12 +2036,42 @@ window = WindUI:CreateWindow({
 })
 window:OnDestroy(shutDown)
 local tab = window:Tab({ Title = "Defense", Icon = "shield" })
+-- Switch positions are remembered in the executor's workspace folder, one "name=on" line each.
+-- Only the user's own clicks are saved: a switch turning itself off (match over) stays on next time.
+local SAVE_FILE = "StadiumPlanner_switches.txt"
+local saved = {}
+pcall(function()
+    if isfile and not isfile(SAVE_FILE) then return end
+    for name, state in string.gmatch(readfile(SAVE_FILE), "([^\r\n=]+)=(%a+)") do
+        if state == "on" or state == "off" then saved[name] = state == "on" end
+    end
+end)
+local function remember(name, on)
+    saved[name] = on
+    local lines = {}
+    for n, v in pairs(saved) do table.insert(lines, n .. "=" .. (v and "on" or "off")) end
+    table.sort(lines)
+    local ok, err = pcall(function() writefile(SAVE_FILE, table.concat(lines, "\n")) end)
+    if not ok then warn("[Planner] couldn't save the switches: " .. tostring(err)) end
+end
+if saved["Pay for walls"] ~= nil then CONFIG.BUY_WALLS = saved["Pay for walls"] end
+
 local function addSwitch(feature, desc)
-    feature.toggle = tab:Toggle({ Title = feature.name, Desc = desc, Value = false, Callback = feature.set })
+    feature.toggle = tab:Toggle({ Title = feature.name, Desc = desc, Value = saved[feature.name] == true, Callback = function(on)
+        remember(feature.name, on)
+        feature.set(on)
+    end })
     feature.status = tab:Paragraph({ Title = feature.name .. " status", Desc = "Off." })
 end
 addSwitch(defense, "Places walls and defenses, then rebuilds broken walls between waves")
-tab:Toggle({ Title = "Pay for walls", Value = CONFIG.BUY_WALLS, Callback = function(on) CONFIG.BUY_WALLS = on end,
+tab:Toggle({ Title = "Pay for walls", Value = CONFIG.BUY_WALLS, Callback = function(on)
+        CONFIG.BUY_WALLS = on
+        remember("Pay for walls", on)
+    end,
     Desc = "When your free walls run out, Auto defense spends Yen to replace destroyed walls. Each one costs more than the last." })
 addSwitch(units, "Places your equipped units in a tight group in front of the base, off the enemy path. Spends Yen.")
 window:SelectTab(1)
+-- Carry on where the user left off. Defense goes first so the units are placed around its route.
+for _, feature in ipairs({ defense, units }) do
+    if saved[feature.name] then feature.set(true) end
+end
