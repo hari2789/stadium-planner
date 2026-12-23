@@ -1585,11 +1585,8 @@ local function keepRebuilding()
     while not halted() do
         task.wait(1)
         if halted() then return end
-        if gameFinished() then
-            say("Match over.")
-            return
-        end
         local now = value("_wave_num")
+        if gameFinished() or (now or 0) < (wave or 0) then return end -- over, or already restarted
         if now ~= wave then wave, waveChanged = now, true end
         local ok, err = pcall(function()
             local clear = fieldClear()
@@ -1907,15 +1904,11 @@ local function placeUnit(u, list)
 end
 
 local function autoUnits()
-    waitForMatch()
     guessedCap, suspected = {}, {} -- switching on again gives guesses another chance
     local placed, skip, wave, total, lastSaid = {}, {}, value("_wave_num"), 0, nil
     local function once(text) if text ~= lastSaid then lastSaid = text; say(text) end end
     while not halted() do
-        if gameFinished() then
-            say("Match over.")
-            return
-        end
+        if gameFinished() or (value("_wave_num") or 0) < (wave or 0) then return end -- over, or already restarted
         if value("_wave_num") ~= wave then wave, skip = value("_wave_num"), {} end
         local list = loadout()
         assert(#list > 0, "you have no units equipped")
@@ -2004,16 +1997,55 @@ local function newFeature(name, body)
     end
     return f
 end
-local defense = newFeature("Auto defense", function()
+-- Runs play() for this match and again for every later one in the same server, so a switch
+-- stays on when a match ends. The next match must look the same for `settle` seconds first.
+local function eachMatch(settle, play, reset)
     waitForMatch()
-    local ok, err = pcall(function()
-        exclusive(placeAll)
-        if CONFIG.REBUILD_WALLS and CONFIG.PLACE_WALLS then keepRebuilding() end
+    while true do
+        if not gameFinished() then
+            local ok, err = pcall(play)
+            if halted() then return end
+            -- A map being taken down can break anything halfway: that isn't a reason to switch off.
+            if not ok and not gameFinished() and matchReady() then error(err, 0) end
+        end
+        say("Match over. Waiting for the next one...")
+        local since, last = os.clock(), nil
+        repeat
+            task.wait(1)
+            if halted() then return end
+            local now = nil
+            if not gameFinished() and matchReady() then
+                local arena = workspace._arena
+                now = tostring(arena:GetAttribute("_layout_seed")) .. tostring(arena:GetAttribute("_cover"))
+            end
+            if now == nil or now ~= last then since, last = os.clock(), now end
+        until last and os.clock() - since >= settle
+        reset()
+    end
+end
+
+local defense = newFeature("Auto defense", function()
+    eachMatch(3, function()
+        local ok, err = pcall(function()
+            exclusive(placeAll)
+            if CONFIG.REBUILD_WALLS and CONFIG.PLACE_WALLS then
+                keepRebuilding()
+            else
+                local wave = value("_wave_num") or 0
+                while not halted() and not gameFinished() and (value("_wave_num") or 0) >= wave do task.wait(1) end
+            end
+        end)
+        ringNeedsYen = 0 -- nobody is saving for walls any more
+        if not ok then error(err, 0) end
+    end, function()
+        -- Last match's walls and entrance are gone: plan from scratch.
+        shared_env.__StadiumMaze, lastDoors, entrance, entranceSeed = nil, nil, nil, nil
     end)
-    ringNeedsYen = 0 -- nobody is saving for walls any more
-    if not ok then error(err, 0) end
 end)
-local units = newFeature("Auto units", autoUnits)
+-- Settles a little longer than the defense, so units are placed around the finished route.
+local units = newFeature("Auto units", function()
+    eachMatch(6, autoUnits, function() learnedCap = {} end)
+end)
 
 -- Pinned to the exact WindUI version (1.6.66) this was written against.
 local WINDUI = "https://raw.githubusercontent.com/Footagesus/WindUI/d2c9bac5f96f997418d680d19cb759892542e492/dist/main.lua"
@@ -2037,7 +2069,7 @@ window = WindUI:CreateWindow({
 window:OnDestroy(shutDown)
 local tab = window:Tab({ Title = "Defense", Icon = "shield" })
 -- Switch positions are remembered in the executor's workspace folder, one "name=on" line each.
--- Only the user's own clicks are saved: a switch turning itself off (match over) stays on next time.
+-- Only the user's own clicks are saved: a switch turning itself off after an error stays on next time.
 local SAVE_FILE = "StadiumPlanner_switches.txt"
 local saved = {}
 pcall(function()
