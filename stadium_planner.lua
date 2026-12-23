@@ -4,10 +4,10 @@
      Auto units     places your equipped units in one tight group in front of the base,
                     beside the enemy path. This spends Yen. It never upgrades or sells.
      Switching off stops; whatever is already placed stays.
-     Right Ctrl hides or shows the window. ]]
+     Left Alt hides or shows the window. ]]
 
 local CONFIG = {
-    WINDOW_KEY = Enum.KeyCode.RightControl, -- hide / show the window
+    WINDOW_KEY = Enum.KeyCode.LeftAlt, -- hide / show the window
     LOAD_WAIT = 120,              -- seconds to wait for the match to finish loading
     PLACE_WALLS = true,
     PLACE_DEFENSES = true,
