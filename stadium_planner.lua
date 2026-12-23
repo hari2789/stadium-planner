@@ -28,6 +28,7 @@ local CONFIG = {
     TEAM_WAIT = 6,                -- seconds to wait for teammates to fill walls you can't afford
     SERVER_WAIT = 6,              -- seconds to wait for an answer from the server
     PLAN_TIME = 15,               -- seconds of planning before it goes with the best found so far
+    REPAIR_WAIT = 8,              -- seconds a broken wall waits for the field to clear before it's replaced anyway
     WALL_PATIENCE = 4,            -- seconds to keep asking for a refused wall before trying another way
     ACTION_DELAY = 0.35,          -- pause between placements
     RING_MIN = 28,                -- closest / furthest a wall may be from the base (studs)
@@ -1600,7 +1601,8 @@ local function buildAll(walls)
     return placed, left, false
 end
 
-local strikes = {} -- how often a repair was refused, per wall
+local strikes = {} -- how often a repair was refused lately, per wall
+local strikeAt = {}
 
 local function placeWalls(progress)
     local banned, placed, plan = {}, 0, nil
@@ -1624,7 +1626,9 @@ local function placeWalls(progress)
         local settled = entrance ~= nil and entranceSeed == workspace._arena:GetAttribute("_layout_seed")
         local s, change = snapshot(), false
         for _, w in ipairs(refused) do
-            strikes[w.key] = (strikes[w.key] or 0) + 1
+            -- Refusals from long ago say nothing about now.
+            if os.clock() - (strikeAt[w.key] or 0) > 60 then strikes[w.key] = 0 end
+            strikes[w.key], strikeAt[w.key] = (strikes[w.key] or 0) + 1, os.clock()
             if not settled or standsIn(s, w.cells) or strikes[w.key] >= 3 then
                 banned[w.key], change = (settled and not standsIn(s, w.cells)) and "no" or "entrance", true
             end
@@ -1914,6 +1918,15 @@ local function restoreRoute(plan)
     return done
 end
 
+-- Route walls still down after a repair (refused, or something was standing there).
+local function routeBroken()
+    local s = snapshot()
+    for _, w in pairs(shared_env.__StadiumMaze and shared_env.__StadiumMaze.built or {}) do
+        if not isUp(s.blocked, w) then return true end
+    end
+    return false
+end
+
 local function rebuild()
     local plan, walls, why = placeWalls()
     if not plan then
@@ -1936,11 +1949,19 @@ local function rebuild()
     return walls + outer + extra, text and text .. paidText()
 end
 
--- "Between waves" = no enemies left, or the wave number just changed (waves can overlap).
+local function standingWalls()
+    local set = {}
+    for _, w in ipairs(tostring(workspace._arena:GetAttribute("_walls") or ""):split(";")) do if w ~= "" then set[w] = true end end
+    return set
+end
+
+-- Best between waves: no enemies left, or the wave number just changed. With Auto Hordes the field
+-- may never clear, so a wall that breaks is replaced after REPAIR_WAIT seconds in any case.
 local function keepRebuilding()
     local wave, waveChanged, checked, lastSaid, wasClear = value("_wave_num"), false, nil, nil, false
-    local unfinished, retryAt, retryUntil = ringOpen, 0, os.clock() + 30
-    local firstRing = ringOpen -- never closed so far: keep trying even in the middle of a wave
+    local unfinished, retryAt, freshUntil = ringOpen, 0, os.clock() + 30
+    local known, brokenAt = standingWalls(), nil
+    local routeTries = 0 -- a route wall may no longer fit, so only ask again a few times
     while not halted() do
         task.wait(1)
         if halted() then return end
@@ -1951,24 +1972,30 @@ local function keepRebuilding()
             local clear = fieldClear()
             if clear and not wasClear then waveChanged = true end -- the field just emptied: check the walls
             wasClear = clear
-            if waveChanged then retryUntil = os.clock() + 30 end
-            -- An unfinished ring gets another go every few seconds, but not deep into a wave.
-            local again = unfinished and os.clock() > retryAt and (clear or firstRing or os.clock() < retryUntil) and canGetWall()
-            if not waveChanged and not clear and not again then return end
+            if waveChanged then freshUntil = os.clock() + 30 end
+            local up = standingWalls()
+            for w in pairs(known) do if not up[w] then brokenAt, routeTries = brokenAt or os.clock(), 0 end end
+            known = up
+            local overdue = brokenAt ~= nil and os.clock() - brokenAt >= CONFIG.REPAIR_WAIT
+            -- An unfinished ring gets another go every few seconds, a bit less often deep into a wave.
+            local pause = (clear or os.clock() < freshUntil) and 0 or 6
+            local again = unfinished and os.clock() > retryAt + pause and canGetWall()
+            if not waveChanged and not clear and not again and not overdue then return end
             -- Only plan again if the walls or your stock changed, or a new wave began.
             local function state() return tostring(workspace._arena:GetAttribute("_walls")) .. "#" .. wallStock() .. tostring(canGetWall()) end
-            if not waveChanged and not again and state() == checked then return end
-            waveChanged = false
+            if not waveChanged and not again and not overdue and state() == checked then return end
+            waveChanged, brokenAt = false, nil
             local walls, text = exclusive(rebuild)
             checked = state()
             unfinished, retryAt = ringOpen, os.clock() + 6
-            firstRing = firstRing and ringOpen
+            if not unfinished and routeTries < 5 and routeBroken() then unfinished, routeTries = true, routeTries + 1 end
             if text and (walls > 0 or text ~= lastSaid) then say(text) end
             lastSaid = text
         end)
-        if not ok and not halted() and err ~= lastSaid then
+        if not ok and not halted() then
+            if err ~= lastSaid then print("[Planner] wall check failed, will try again: " .. tostring(err)) end
             lastSaid = err
-            print("[Planner] wall check failed, will try again: " .. tostring(err))
+            brokenAt = brokenAt or os.clock() -- look again soon, not only when the next wave starts
         end
     end
 end
