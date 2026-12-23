@@ -1,3 +1,4 @@
+--!nocheck
 --[[ HEAVEN'S STADIUM AUTO-PLANNER (Anime Adventures, Heavens Arena)
      Execute it, then use the switches in the window.
      Auto defense   places walls and defenses, then rebuilds broken walls between waves
@@ -12,6 +13,8 @@ local CONFIG = {
     PLACE_WALLS = true,
     PLACE_DEFENSES = true,
     LONGER_ROUTE = true,          -- use spare walls inside the funnel to make enemies walk further
+    OUTER_FUNNEL = true,          -- use spare walls outside the entrance to make all lanes meet further out
+    KEEP_FOR_REPAIRS = 1,         -- free walls held back from the outer funnel
     KEEP_SPARE_WALLS = 2,         -- walls held back from that, for repairs
     MIN_GAIN = 8,                 -- an extra wall must add at least this many studs of walking
     MINE_WORTH = 8,               -- studs of walking one already placed mine on the route is worth
@@ -23,6 +26,9 @@ local CONFIG = {
     WALL_MAX_PRICE = math.huge,   -- never pay more than this for one wall (each one costs more than the last)
     TEAM_USES_SCRIPT = false,     -- true if teammates run this too: splits the walls between you
     TEAM_WAIT = 6,                -- seconds to wait for teammates to fill walls you can't afford
+    SERVER_WAIT = 6,              -- seconds to wait for an answer from the server
+    PLAN_TIME = 15,               -- seconds of planning before it goes with the best found so far
+    WALL_PATIENCE = 4,            -- seconds to keep asking for a refused wall before trying another way
     ACTION_DELAY = 0.35,          -- pause between placements
     RING_MIN = 28,                -- closest / furthest a wall may be from the base (studs)
     RING_MAX = 72,
@@ -43,6 +49,7 @@ local CONFIG = {
 -- ===================== PLANNER (pure maths, no Roblox calls) =====================
 -- Cells are 2 studs, relative to the base centre. Cell (cx,cz) covers [cx*2,cx*2+2].
 local Core = {}
+Core.late = function() return false end -- true once planning has taken long enough: use the best so far
 Core.yield = function() end -- replaced by the live part so long planning doesn't freeze the game
 local H = 100 -- half size in cells (+-200 studs, reaches every spawn door)
 local N = H * 2
@@ -80,50 +87,52 @@ end
 -- Walking distance to the base from every cell (diagonals may not cut corners).
 function Core.distances(blocked)
     local dist = table.create(N * N, huge)
-    local buckets = {}
-    for b = 0, 14 do buckets[b] = {} end
+    -- 15 lists, one per distance still within reach (a step costs 10 or 14), reused in turn.
+    local lists, sizes = {}, {}
+    for b = 1, 15 do lists[b], sizes[b] = {}, 0 end
     local pending = 0
     for cx = -4, 3 do
         for cz = -4, 3 do
             local i = idx(cx, cz)
             if not blocked[i] then
                 dist[i] = 0
-                table.insert(buckets[0], i)
                 pending += 1
+                lists[1][pending] = i
             end
         end
     end
+    sizes[1] = pending
     local d = 0
     while pending > 0 do
-        local q = buckets[d % 15]
-        local k = 1
-        while k <= #q do
+        local slot = d % 15 + 1
+        local q, near, far = lists[slot], (d + 10) % 15 + 1, (d + 14) % 15 + 1
+        local nearList, farList, nearSize, farSize = lists[near], lists[far], sizes[near], sizes[far]
+        local before = nearSize + farSize
+        local d10, d14 = d + 10, d + 14
+        for k = 1, sizes[slot] do
             local i = q[k]
-            k += 1
-            pending -= 1
             if dist[i] == d then
-                local col, row = (i - 1) // N, (i - 1) % N
-                if col > 0 and col < N - 1 and row > 0 and row < N - 1 then
-                    local w, e, s, n = not blocked[i - N], not blocked[i + N], not blocked[i - 1], not blocked[i + 1]
-                    local function relax(j, cost)
-                        if d + cost < dist[j] then
-                            dist[j] = d + cost
-                            table.insert(buckets[(d + cost) % 15], j)
-                            pending += 1
-                        end
+                local row = (i - 1) % N
+                if i > N and i <= N * N - N and row > 0 and row < N - 1 then
+                    local jw, je = i - N, i + N
+                    local w, e, s, n = not blocked[jw], not blocked[je], not blocked[i - 1], not blocked[i + 1]
+                    if w and d10 < dist[jw] then dist[jw] = d10; nearSize += 1; nearList[nearSize] = jw end
+                    if e and d10 < dist[je] then dist[je] = d10; nearSize += 1; nearList[nearSize] = je end
+                    if s then
+                        if d10 < dist[i - 1] then dist[i - 1] = d10; nearSize += 1; nearList[nearSize] = i - 1 end
+                        if w and d14 < dist[jw - 1] and not blocked[jw - 1] then dist[jw - 1] = d14; farSize += 1; farList[farSize] = jw - 1 end
+                        if e and d14 < dist[je - 1] and not blocked[je - 1] then dist[je - 1] = d14; farSize += 1; farList[farSize] = je - 1 end
                     end
-                    if w then relax(i - N, 10) end
-                    if e then relax(i + N, 10) end
-                    if s then relax(i - 1, 10) end
-                    if n then relax(i + 1, 10) end
-                    if w and s and not blocked[i - N - 1] then relax(i - N - 1, 14) end
-                    if w and n and not blocked[i - N + 1] then relax(i - N + 1, 14) end
-                    if e and s and not blocked[i + N - 1] then relax(i + N - 1, 14) end
-                    if e and n and not blocked[i + N + 1] then relax(i + N + 1, 14) end
+                    if n then
+                        if d10 < dist[i + 1] then dist[i + 1] = d10; nearSize += 1; nearList[nearSize] = i + 1 end
+                        if w and d14 < dist[jw + 1] and not blocked[jw + 1] then dist[jw + 1] = d14; farSize += 1; farList[farSize] = jw + 1 end
+                        if e and d14 < dist[je + 1] and not blocked[je + 1] then dist[je + 1] = d14; farSize += 1; farList[farSize] = je + 1 end
+                    end
                 end
             end
         end
-        buckets[d % 15] = {}
+        pending += nearSize + farSize - before - sizes[slot]
+        sizes[near], sizes[far], sizes[slot] = nearSize, farSize, 0
         d += 1
     end
     return dist
@@ -385,6 +394,7 @@ function Core.planWalls(state, cfg)
         rings = with
     end
     for r = 1, math.min(#rings, cfg.RINGS_TO_SCORE) do
+        if best and Core.late() then break end
         local ring = rings[r]
         -- Gap-only spots have a unit in the way: fine as the entrance, not as a wall.
         local gapOnly = 0
@@ -419,7 +429,7 @@ function Core.planWalls(state, cfg)
                         if gap.key == state.keepGap then score += 1000 end
                         do
                             local walls = {}
-                            for _, w in ipairs(ring.walls) do if w ~= gap and not w.gapOnly then table.insert(walls, w) end end
+                            for _, w in ipairs(ring.walls) do if w ~= gap then table.insert(walls, w) end end
                             local option = { score = score, gap = gap, walls = walls, blocked = b, dist = dist, killPath = kill, gapX = gx, gapZ = gz }
                             table.insert(options, option)
                             if not best or score > best.score then best = option end
@@ -442,7 +452,7 @@ function Core.planWalls(state, cfg)
             end
         end
         -- Nothing fits the usual limits: look wider, then accept a ring with some spots still occupied.
-        if not cfg.RELAXED or not cfg.PARTIAL then
+        if (not cfg.RELAXED or not cfg.PARTIAL) and not Core.late() then
             local looser = table.clone(cfg)
             looser.PARTIAL = cfg.RELAXED
             looser.RELAXED = true
@@ -460,6 +470,7 @@ function Core.planWalls(state, cfg)
         local quick = table.clone(cfg)
         quick.BEAM = 3
         for k = 1, math.min(#options, cfg.ENTRANCES_TO_TRY) do
+            if Core.late() then break end
             local o = options[k]
             local extra, before, after = Core.planMaze(o.blocked, o.gap, state.cands, {}, math.min(state.stock - #o.walls, 4), quick)
             if #extra > 0 then o.score += after.value - before.value end
@@ -561,6 +572,7 @@ function Core.planMaze(blocked, gap, cands, placed, budget, cfg)
     end
     local beam, all, seen = { { walls = {}, key = "", blocked = blocked, route = base } }, {}, {}
     for _ = 1, budget do
+        if Core.late() then break end
         local nextBeam = {}
         for _, state in ipairs(beam) do
             local tried = {}
@@ -603,6 +615,109 @@ function Core.planMaze(blocked, gap, cands, placed, budget, cfg)
         pause()
     end
     return {}, base, base
+end
+
+-- ---- outer funnel ----
+-- Walls outside the entrance that make every enemy lane join up further out, so they all
+-- walk the last stretch together. It's a second ring that has to pass outside the entrance;
+-- leaving one wall of it out is where the lanes now meet.
+
+-- How far out from the base do all lanes walk together (never more than 8 studs apart)?
+function Core.joined(blocked, dist, placed, doors, ox, oz, cfg)
+    local starts, lost = Core.doorCells(blocked, dist, doors, ox, oz)
+    if lost > 0 or #starts == 0 then return nil end
+    local paths, at, known = {}, {}, {}
+    for _, s in ipairs(starts) do
+        if not known[s] then
+            known[s] = true
+            local path = Core.trace(blocked, dist, s)
+            if not path then return nil end
+            table.insert(paths, path)
+            table.insert(at, #path)
+        end
+    end
+    local out, met, far = { length = 0, value = 0 }, {}, 0
+    while true do
+        local x1, z1, x2, z2 = huge, huge, -huge, -huge
+        for n, path in ipairs(paths) do
+            while at[n] > 1 and dist[path[at[n]]] < far do at[n] -= 1 end
+            local cx, cz = uncell(path[at[n]])
+            x1, z1, x2, z2 = math.min(x1, cx), math.min(z1, cz), math.max(x2, cx), math.max(z2, cz)
+            if at[n] == 1 then return out end
+        end
+        if math.max(x2 - x1, z2 - z1) > 4 then return out end
+        local x, z = x1 + x2 + 1, z1 + z2 + 1
+        out.length = far / 5
+        out.value += 2 * (x * x + z * z <= (cfg.KILL_RADIUS + 10) ^ 2 and 1 or 0.3)
+        for n, d in ipairs(placed) do
+            if d.kind == "arena_mine" and not met[n] and (d.x - x) ^ 2 + (d.z - z) ^ 2 <= 25 then
+                met[n] = true
+                out.value += cfg.MINE_WORTH
+            end
+        end
+        far += 10
+    end
+end
+
+function Core.planOuter(blocked, gap, cands, placed, doors, ox, oz, budget, cfg)
+    local start = Core.joined(blocked, Core.distances(blocked), placed, doors, ox, oz, cfg)
+    if not start or budget <= 0 then return {}, start, start end
+    local indoors = Core.distances(withWalls(blocked, { gap }))
+    local gapCell, gx, gz = {}, 0, 0
+    for _, c in ipairs(gap.cells) do
+        gapCell[idx(c[1], c[2])] = true
+        gx += (c[1] * 2 + 1) / #gap.cells
+        gz += (c[2] * 2 + 1) / #gap.cells
+    end
+    local usable = {}
+    for _, cand in ipairs(cands) do
+        local ok, near = not cand.gapOnly, huge
+        for _, c in ipairs(cand.cells) do
+            local i = idx(c[1], c[2])
+            if gapCell[i] or indoors[i] < huge then ok = false end
+            near = math.min(near, sqrt((c[1] * 2 + 1 - gx) ^ 2 + (c[2] * 2 + 1 - gz) ^ 2))
+        end
+        if ok then table.insert(usable, { near = near, cand = cand }) end
+    end
+    local wide = table.clone(cfg)
+    wide.RING_MIN, wide.RING_MAX, wide.OCCUPIED_COST = 16, 90, 0
+    local mustFit = Core.roomy(blocked, gap)
+    local seen, options = {}, {}
+    for _, away in ipairs({ 6, 12, 18, 24, 32, 40 }) do
+        if Core.late() then break end
+        local list = {}
+        for _, u in ipairs(usable) do if u.near >= away then table.insert(list, u.cand) end end
+        local rings = Core.findRings(blocked, list, wide)
+        pause()
+        for r = 1, math.min(#rings, 8) do
+            local ring = rings[r]
+            if not seen[ring.key] and #ring.walls - 1 <= budget then
+                seen[ring.key] = true
+                for _, meet in ipairs(ring.walls) do
+                    if #meet.cells >= cfg.MIN_GAP_CELLS then
+                        local b = withWalls(blocked, ring.walls, meet)
+                        local shut = withWalls(b, { meet })
+                        local route = #ring.walls > 1 and Core.joined(b, Core.distances(b), placed, doors, ox, oz, cfg)
+                        if route and route.value - cfg.MIN_GAIN * (#ring.walls - 1) > start.value
+                            and #(Core.doorCells(shut, Core.distances(shut), doors, ox, oz)) == 0 then
+                            local walls = {}
+                            for _, w in ipairs(ring.walls) do if w ~= meet then table.insert(walls, w) end end
+                            table.insert(options, { walls = walls, route = route, blocked = b, meet = meet,
+                                key = ring.key .. ">" .. meet.key, score = route.value - cfg.MIN_GAIN * #walls })
+                        end
+                        pause()
+                    end
+                end
+            end
+        end
+    end
+    table.sort(options, function(a, b) return a.score == b.score and a.key < b.key or a.score > b.score end)
+    for _, o in ipairs(options) do
+        if o.score <= start.value then break end
+        if not mustFit or Core.roomy(o.blocked, o.meet) then return o.walls, start, o.route end
+        pause()
+    end
+    return {}, start, start
 end
 
 -- Enemy traffic per cell plus walking direction, from the game's own routes or our trace.
@@ -953,14 +1068,20 @@ local function shutDown()
 end
 shared_env.__StadiumPlanner = shutDown
 
-local lastYield = os.clock()
+-- Planning runs in slices between frames: at least 8 ms, or a third of the frame when the
+-- game itself is slow, so a busy horde doesn't stretch it to minutes.
+local lastYield, slice, deadline = os.clock(), 0.008, math.huge
 Core.yield = function()
-    if os.clock() - lastYield > 0.008 then
-        task.wait()
+    if os.clock() - lastYield > slice then
+        local frame = task.wait()
+        slice = math.clamp((tonumber(frame) or 0) * 0.35, 0.008, 0.04)
         lastYield = os.clock()
         if halted() then error("stopped", 0) end
     end
 end
+Core.late = function() return os.clock() > deadline end
+local step, stepSince = "idle", os.clock() -- what the building thread is doing right now
+local function doing(text) step, stepSince = text, os.clock() end
 
 -- The game's own modules, taken from the scripts that already loaded them.
 local G
@@ -1118,25 +1239,56 @@ local function snapshot()
     return s
 end
 
+-- Is a player's unit or defense (which won't walk away) on these cells?
+local function standsIn(s, cells)
+    for _, b in ipairs(s.bodies) do
+        for _, c in ipairs(cells) do
+            if abs(b.x - c[1] * 2 - 1) < b.r + 2 and abs(b.z - c[2] * 2 - 1) < b.r + 2 then return true end
+        end
+    end
+    return false
+end
+
 local function addCandidates(s, banned)
     s.cands = {}
+    local spent, slow = 0, false
     for _, along in ipairs({ "x", "z" }) do
         for gx = -12, 12 do
             for gz = -12, 12 do
                 local key = along .. gx .. "," .. gz
-                if not banned[key] then
-                    local ok, cells, reason = G.PlacementCore.arena_wall_spot_ok(along, gx, gz)
+                local run = Core.openRun(s.blocked, along, gx, gz)
+                if banned[key] then
+                    -- No wall can go here, so it may as well be the entrance.
+                    if banned[key] == "entrance" and #run >= CONFIG.MIN_GAP_CELLS then
+                        table.insert(s.cands, { key = key, along = along, gx = gx, gz = gz, cells = run, gapOnly = true })
+                    end
+                elseif #run >= 2 then
+                    local ok, cells, reason
+                    if not slow then
+                        local t = os.clock()
+                        ok, cells, reason = G.PlacementCore.arena_wall_spot_ok(along, gx, gz)
+                        spent += os.clock() - t
+                        slow = spent > 2
+                        if slow then print("[Planner] the game's wall check is slow right now, using my own for the rest") end
+                    else
+                        -- Same rules as far as I know them; the game still checks each wall as it's placed.
+                        ok, cells = true, run
+                        for _, c in ipairs(run) do if abs(c[1] * 2 + 1) < 16 and abs(c[2] * 2 + 1) < 16 then ok = false end end
+                        if ok and standsIn(s, run) then ok, reason = false, "overlap_unit" end
+                    end
                     if ok and cells and #cells >= 2 then
                         table.insert(s.cands, { key = key, along = along, gx = gx, gz = gz, cells = cells })
                     elseif not ok and reason == "overlap_unit" then
-                        local run = Core.openRun(s.blocked, along, gx, gz)
-                        if #run >= CONFIG.MIN_GAP_CELLS then
+                        if not standsIn(s, run) then
+                            -- Only enemies passing through: the spot frees up by itself.
+                            table.insert(s.cands, { key = key, along = along, gx = gx, gz = gz, cells = run })
+                        elseif #run >= CONFIG.MIN_GAP_CELLS then
                             table.insert(s.cands, { key = key, along = along, gx = gx, gz = gz, cells = run, gapOnly = true })
                         end
                     end
                 end
+                Core.yield()
             end
-            Core.yield()
         end
     end
     return s
@@ -1210,7 +1362,10 @@ local function mazeWalls(s)
 end
 
 local function makePlan(banned)
+    doing("checking wall spots")
     local s = addCandidates(snapshot(), banned or {})
+    doing("planning the ring")
+    deadline = os.clock() + CONFIG.PLAN_TIME
     if entrance and entranceSeed == s.seed then s.keepGap = entrance end
     if CONFIG.LONGER_ROUTE then s.stock = wallStock() - CONFIG.KEEP_SPARE_WALLS end
     for _, w in pairs(mazeWalls(s)) do
@@ -1239,7 +1394,17 @@ local function makePlan(banned)
 end
 
 local function invoke(name, ...)
-    local r = table.pack(pcall(G.EndpointsClient.invoke_server, name, ...))
+    -- The server sometimes never answers. Don't let that hang the whole script.
+    local r, args = nil, table.pack(...)
+    task.spawn(function() r = table.pack(pcall(G.EndpointsClient.invoke_server, name, table.unpack(args, 1, args.n))) end)
+    local asked = os.clock()
+    while not r do
+        if os.clock() - asked > CONFIG.SERVER_WAIT then
+            warn(("[Planner] the server didn't answer %s within %d seconds, carrying on"):format(name, CONFIG.SERVER_WAIT))
+            return false
+        end
+        task.wait()
+    end
     if not r[1] then warn("[Planner] " .. name .. " errored: " .. tostring(r[2])); return false end
     return table.unpack(r, 2, r.n)
 end
@@ -1296,27 +1461,49 @@ local function missing(plan)
     return left, s
 end
 
--- Tries to put one wall up. The game often refuses only because something is walking through,
--- so ask a few times before calling the spot bad.
+-- Asks for one wall. Returns: is it up, did we place it, why not.
 local function buildWall(w)
-    local reason = nil
-    for try = 1, 3 do
-        if halted() then error("stopped", 0) end
-        local s = snapshot()
-        if isUp(s.blocked, w) then return true, false end -- a teammate may have just built it
-        if not canGetWall() then return false, false, "stock" end
-        local before = s.arena:GetAttribute("_walls")
-        local ok, _, why = G.PlacementCore.arena_wall_spot_ok(w.along, w.gx, w.gz)
-        if ok and requestWall(w, function() return s.arena:GetAttribute("_walls") ~= before end) then return true, true end
-        task.wait(CONFIG.ACTION_DELAY)
-        reason = why or heard[1] or "the server said no"
-        if try < 3 then task.wait(1) end
-    end
+    if halted() then error("stopped", 0) end
+    local s = snapshot()
+    if isUp(s.blocked, w) then return true, false end -- a teammate may have just built it
+    if not canGetWall() then return false, false, "stock" end
+    local before = s.arena:GetAttribute("_walls")
+    doing("asking for wall " .. w.key)
+    local ok, _, why = G.PlacementCore.arena_wall_spot_ok(w.along, w.gx, w.gz)
+    if ok and requestWall(w, function() return s.arena:GetAttribute("_walls") ~= before end) then return true, true end
+    local reason = tostring(why or heard[1] or "the server said no")
+    if ok then task.wait(CONFIG.ACTION_DELAY) end
     if isUp(snapshot().blocked, w) then return true, false end
-    return false, false, tostring(reason)
+    return false, false, reason
 end
 
-local function placeWalls()
+-- The game often refuses only because something is walking through. So put up every wall
+-- that can go up right away, and meanwhile keep asking for the refused ones.
+local function buildAll(walls)
+    local placed, left, why = 0, walls, {}
+    local giveUp = os.clock() + CONFIG.WALL_PATIENCE
+    while true do
+        local refused = {}
+        for _, w in ipairs(left) do
+            local up, mine, reason = buildWall(w)
+            if mine then placed += 1 end
+            if reason == "stock" then return placed, {}, true end
+            if not up then
+                table.insert(refused, w)
+                why[w] = reason
+            end
+        end
+        left = refused
+        if #left == 0 or os.clock() > giveUp then break end
+        task.wait(0.25)
+    end
+    for _, w in ipairs(left) do print(("[Planner] wall %s refused (%s)"):format(w.key, why[w])) end
+    return placed, left, false
+end
+
+local strikes = {} -- how often a repair was refused, per wall
+
+local function placeWalls(progress)
     local banned, placed, plan = {}, 0, nil
     for round = 1, 12 do
         local _, option, why = makePlan(banned)
@@ -1327,28 +1514,28 @@ local function placeWalls()
             if need > now + (count >= need and 2 or 0) then option = nil end
         end
         if not option and not plan then ringNeedsYen = 0; ringOpen = why ~= "closed"; return nil, placed, why end
-        local last = option == nil or round == 12
-        plan = option or plan -- no other ring: finish this one as far as possible
-        local refused = false
-        for _, w in ipairs(plan.walls) do
-            if not (last and banned[w.key]) then
-                local up, mine, reason = buildWall(w)
-                if mine then placed += 1 end
-                if not up then
-                    if reason == "stock" then last = true; break end
-                    print(("[Planner] wall %s refused (%s)"):format(w.key, reason))
-                    banned[w.key] = true
-                    refused = true
-                    if not last then break end
-                end
+        if not option then break end -- no better ring: keepRebuilding() comes back for the rest
+        plan = option
+        if progress then progress(#missing(plan)) end
+        local mine, refused, noStock = buildAll(plan.walls)
+        placed += mine
+        if noStock or #refused == 0 then break end
+        -- First build: the entrance may go wherever a wall is refused. Repairs: the defenses are
+        -- aimed at the entrance, so wait for passing enemies and only move it if nothing else helps.
+        local settled = entrance ~= nil and entranceSeed == workspace._arena:GetAttribute("_layout_seed")
+        local s, change = snapshot(), false
+        for _, w in ipairs(refused) do
+            strikes[w.key] = (strikes[w.key] or 0) + 1
+            if not settled or standsIn(s, w.cells) or strikes[w.key] >= 3 then
+                banned[w.key], change = (settled and not standsIn(s, w.cells)) and "no" or "entrance", true
             end
         end
-        if last or not refused then break end
+        if not change then break end
     end
     entrance, entranceSeed = plan.gap.key, workspace._arena:GetAttribute("_layout_seed")
     if #missing(plan) > 0 then
         ringNeedsYen = canGetWall() and 0 or #missing(plan)
-        waitFor(CONFIG.TEAM_WAIT, function() return #missing(plan) == 0 end)
+        if not canGetWall() then waitFor(CONFIG.TEAM_WAIT, function() return #missing(plan) == 0 end) end
     end
     ringNeedsYen = canGetWall() and 0 or #missing(plan)
     ringOpen = #missing(plan) > 0
@@ -1364,6 +1551,48 @@ local function rememberRoute(w)
     end
 end
 
+-- Could enemies still walk in with this wall standing as well?
+local function staysOpen(s, w)
+    local b = withWalls(s.blocked, { w })
+    return #(Core.doorCells(b, Core.distances(b), s.doors, s.ox, s.oz)) > 0
+end
+
+-- Spend spare free walls outside the entrance, so all lanes meet further out.
+local function extendFunnel(plan)
+    if not CONFIG.OUTER_FUNNEL or not plan or #missing(plan) > 0 then return 0, 0, 0 end
+    local spare = wallStock() - CONFIG.KEEP_FOR_REPAIRS
+    if spare <= 0 then return 0, 0, 0 end
+    doing("planning the outer funnel")
+    deadline = os.clock() + CONFIG.PLAN_TIME
+    local s = snapshot()
+    local open, leaks = Core.checkFunnel(s.blocked, plan.gap, s.doors, s.ox, s.oz)
+    if open == 0 or leaks > 0 then return 0, 0, 0 end
+    addCandidates(s, {})
+    local walls, before, after = Core.planOuter(s.blocked, plan.gap, s.cands, s.placed, s.doors, s.ox, s.oz, math.min(spare, 6), CONFIG)
+    local placed, left, giveUp = 0, walls, os.clock() + CONFIG.WALL_PATIENCE * 2
+    while #left > 0 and wallStock() > 0 do
+        local refused = {}
+        for _, w in ipairs(left) do
+            if wallStock() <= 0 then break end -- never paid for with Yen
+            if staysOpen(snapshot(), w) then
+                local up, mine = buildWall(w)
+                if mine then
+                    placed += 1
+                    mazeWalls(snapshot())[w.key] = w
+                    rememberRoute(w)
+                elseif not up then
+                    table.insert(refused, w)
+                end
+            end
+        end
+        left = refused
+        if os.clock() > giveUp then break end
+        if #left > 0 then task.wait(0.25) end
+    end
+    if #walls == 0 then return 0, 0, 0 end
+    return placed, before.length, #left == 0 and after.length or before.length
+end
+
 -- Spend spare walls on a longer walk between the entrance and the base.
 local function lengthenRoute(plan)
     if not CONFIG.LONGER_ROUTE or not plan or #missing(plan) > 0 then return 0, 0, 0 end
@@ -1372,6 +1601,8 @@ local function lengthenRoute(plan)
     local first = Core.innerRoute(s.blocked, plan.gap, {}, CONFIG)
     if open == 0 or leaks > 0 or not first then return 0, 0, 0 end
     local banned, placed = {}, 0
+    doing("planning a longer route")
+    deadline = os.clock() + CONFIG.PLAN_TIME
     for _ = 1, 4 do
         local spare = wallStock() - CONFIG.KEEP_SPARE_WALLS
         if spare <= 0 then break end
@@ -1469,23 +1700,34 @@ local function waitForMatch()
     error("the match didn't finish loading. Join a Heaven's Stadium match and switch it on again.", 0)
 end
 
+local function outerText(n, before, after)
+    if after <= before then return (" %d outer wall(s) placed, the rest is still blocked."):format(n) end
+    return (" %d outer wall(s): enemies now walk the last %d studs together instead of %d."):format(n, after, before)
+end
+
 local function placeAll()
     say("Planning and placing...")
     local plan, walls, why = nil, 0, nil
-    if CONFIG.PLACE_WALLS then plan, walls, why = placeWalls() end
+    if CONFIG.PLACE_WALLS then
+        plan, walls, why = placeWalls(function(n) if n > 0 then say(("Building the ring: %d wall(s) to go..."):format(n)) end end)
+    end
     local extra, before, after = 0, 0, 0
+    local outer, joined, joins = 0, 0, 0
     if plan then
+        say("Planning the outer funnel...")
+        outer, joined, joins = extendFunnel(plan)
         say("Looking for a longer route...")
         extra, before, after = lengthenRoute(plan)
     end
     say("Placing defenses...")
+    doing("placing defenses")
     local tally = CONFIG.PLACE_DEFENSES and placeDefenses(plan) or {}
     local result
     if plan then
         local left, s = missing(plan)
         if #left > 0 then
             result = ("%d wall(s) placed, %d still missing (%s), so there is more than one way in."):format(walls, #left,
-                canGetWall() and "spots refused, switch off and on to retry" or select(2, canGetWall()))
+                canGetWall() and "something is in the way, still trying" or select(2, canGetWall()))
         else
             local open, leaks = Core.checkFunnel(s.blocked, plan.gap, s.doors, s.ox, s.oz)
             result = (leaks == 0 and open > 0) and ("%d wall(s) placed. Checked: every door leads to the one entrance."):format(walls)
@@ -1493,6 +1735,9 @@ local function placeAll()
         end
     else
         result = why == "closed" and "Base already walled in." or (CONFIG.PLACE_WALLS and "No single-entrance ring found." or "Walls skipped.")
+    end
+    if outer > 0 then
+        result ..= outerText(outer, joined, joins)
     end
     if after > before then
         result ..= (" %d extra wall(s): the walk from the entrance went from %d to %d studs."):format(extra, before, after)
@@ -1522,14 +1767,26 @@ end
 
 -- Only one switch builds at a time, so they never plan around each other's half-done work.
 local acting = false
+local builder = nil -- the switch that is building right now
 local function exclusive(fn)
     while acting do
         task.wait(0.1)
         if halted() then error("stopped", 0) end
     end
     acting = true
+    builder = runs[coroutine.running()] and runs[coroutine.running()].feature
+    doing("starting")
+    -- If a step takes long, show what it's busy with instead of looking frozen.
+    local finished = false
+    task.spawn(function()
+        while not finished and not closed do
+            local quiet = floor(os.clock() - stepSince)
+            if quiet > 8 and builder and builder.status then show(builder, ("Still %s (%d s)..."):format(step, quiet)) end
+            for _ = 1, 10 do if not finished then task.wait(0.4) end end
+        end
+    end)
     local r = table.pack(pcall(fn))
-    acting = false
+    finished, acting, builder = true, false, nil
     if not r[1] then error(r[2], 0) end
     return table.unpack(r, 2, r.n)
 end
@@ -1548,7 +1805,7 @@ local function restoreRoute(plan)
         if not canGetWall() or quiet and not fieldClear() then break end -- the next wave has begun
         local now = snapshot()
         local before = now.arena:GetAttribute("_walls")
-        if not isUp(now.blocked, w) and Core.innerRoute(withWalls(now.blocked, { w }), plan.gap, {}, CONFIG)
+        if not isUp(now.blocked, w) and staysOpen(now, w) and Core.innerRoute(withWalls(now.blocked, { w }), plan.gap, {}, CONFIG)
             and G.PlacementCore.arena_wall_spot_ok(w.along, w.gx, w.gz)
             and requestWall(w, function() return now.arena:GetAttribute("_walls") ~= before end) then
             mazeWalls(snapshot())[w.key] = w
@@ -1570,18 +1827,21 @@ local function rebuild()
             canGetWall() and "something is in the way, trying again shortly" or select(2, canGetWall())) .. paidText()
     end
     walls += restoreRoute(plan)
+    local outer, joined, joins = extendFunnel(plan)
     local extra, _, after = lengthenRoute(plan)
     local text = walls > 0 and ("%d wall(s) rebuilt. Back to one entrance."):format(walls) or nil
     if extra > 0 then
         text = (text and text .. " " or "") .. ("%d route wall(s) added; the walk is now %d studs."):format(extra, after)
     end
-    return walls + extra, text and text .. paidText()
+    if outer > 0 then text = (text or "") .. outerText(outer, joined, joins) end
+    return walls + outer + extra, text and text .. paidText()
 end
 
 -- "Between waves" = no enemies left, or the wave number just changed (waves can overlap).
 local function keepRebuilding()
     local wave, waveChanged, checked, lastSaid, wasClear = value("_wave_num"), false, nil, nil, false
     local unfinished, retryAt, retryUntil = ringOpen, 0, os.clock() + 30
+    local firstRing = ringOpen -- never closed so far: keep trying even in the middle of a wave
     while not halted() do
         task.wait(1)
         if halted() then return end
@@ -1594,7 +1854,7 @@ local function keepRebuilding()
             wasClear = clear
             if waveChanged then retryUntil = os.clock() + 30 end
             -- An unfinished ring gets another go every few seconds, but not deep into a wave.
-            local again = unfinished and os.clock() > retryAt and (clear or os.clock() < retryUntil) and canGetWall()
+            local again = unfinished and os.clock() > retryAt and (clear or firstRing or os.clock() < retryUntil) and canGetWall()
             if not waveChanged and not clear and not again then return end
             -- Only plan again if the walls or your stock changed, or a new wave began.
             local function state() return tostring(workspace._arena:GetAttribute("_walls")) .. "#" .. wallStock() .. tostring(canGetWall()) end
@@ -1603,6 +1863,7 @@ local function keepRebuilding()
             local walls, text = exclusive(rebuild)
             checked = state()
             unfinished, retryAt = ringOpen, os.clock() + 6
+            firstRing = firstRing and ringOpen
             if text and (walls > 0 or text ~= lastSaid) then say(text) end
             lastSaid = text
         end)
