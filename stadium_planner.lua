@@ -37,6 +37,7 @@ local CONFIG = {
     OCCUPIED_COST = 0,
     MIN_GAP_CELLS = 4,            -- entrance is at least this many 2-stud cells wide
     RINGS_TO_SCORE = 6,
+    GUM_SPACING = 24,             -- studs of walking to keep between gumballs along the enemy path
     FALLBACK_SPOTS = 25,          -- next-best spots kept per defense
     UNIT_COPIES = 99,             -- most copies of each unit to place (the game's own limit still applies)
     UNIT_RING = 15.4,             -- units stay within this many studs of the base (the "UNIT PLACEMENT" ring)
@@ -820,6 +821,40 @@ local function roll(blocked, x, z, dx, dz, half)
     return t, false
 end
 
+-- What a gumball rolling along d from here is worth, where on the route it hits (walking
+-- distance to the base) and how far it rolls between bounces.
+local function gumLine(env, stats, x, z, d)
+    local half = (stats.width or 4) / 2
+    local ahead, okA = roll(env.blocked, x, z, d[1], d[2], half * 0.75)
+    local behind, okB = roll(env.blocked, x, z, -d[1], -d[2], half * 0.75)
+    local span = math.max(ahead + behind, 8)
+    -- Hordes walk about 14 studs wide. A ball crossing the path meets all of them,
+    -- one rolling along it only those in its own narrow strip.
+    local passes = (stats.speed or 22) / span * (2 / 14) -- per 2-stud lane point
+    local strip = math.min((2 * half + 2) / 14, 1)
+    local hits, worth, common, far = 0, 0, 0, 0
+    for _, p in ipairs(env.lane) do
+        local dx, dz = p.x - x, p.z - z
+        local along, side = dx * d[1] + dz * d[2], abs(dx * d[2] - dz * d[1])
+        if side <= half + 1 and along <= ahead and along >= -behind then
+            local with = math.min(abs(p.fx * d[1] + p.fz * d[2]), 1)
+            local h = p.share * (strip * with + (1 - with)) * passes
+            hits += h
+            worth += h * env.ahead(p.D) -- the debuff lasts for the walk after the hit
+            common += h * p.share
+            far += h * p.D
+        end
+    end
+    if hits <= 0 then return 0, 0, span end
+    local s = worth * math.min(1, 3 / hits) * ((okA and okB) and 1 or ((okA or okB) and 0.35 or 0.1))
+    s *= common / hits -- where all enemies pass, not just one lane
+    if span > 32 then s *= (32 / span) ^ 2 end
+    -- Rolling through the base itself is too late to help.
+    local offset, t0 = abs(x * d[2] - z * d[1]), -(x * d[1] + z * d[2])
+    if offset < 10 and t0 <= ahead and t0 >= -behind then s *= 0.25 end
+    return s, far / hits, span
+end
+
 -- env: blocked, dist, lane, T, units, placed{kind,x,z}, gapX, gapZ, reserved{cell}
 -- valid(kind,x,z) says whether the spot is legal and unoccupied right now.
 function Core.rank(kind, stats, env, valid, cfg)
@@ -839,8 +874,17 @@ function Core.rank(kind, stats, env, valid, cfg)
         return c
     end
     for _, p in ipairs(env.lane) do p.c = p.c or cover(p.x, p.z) end
+    local gums = {} -- everyone's gumballs already down
     if kind == "arena_gum_cannon" or kind == "arena_air_cannon" then
         laneProfile(env, dpsMax)
+        for _, g in ipairs(kind == "arena_gum_cannon" and env.placed or {}) do
+            if g.kind == kind then
+                -- Its direction isn't published, so assume the better of the two.
+                local s1, D1 = gumLine(env, stats, g.x, g.z, DIRS[1])
+                local s2, D2 = gumLine(env, stats, g.x, g.z, DIRS[3])
+                table.insert(gums, { x = g.x, z = g.z, D = math.max(s1, s2) > 0 and (s1 >= s2 and D1 or D2) or nil })
+            end
+        end
         for _, p in ipairs(env.lane) do
             p.mines = 0
             for _, d in ipairs(env.placed) do
@@ -921,41 +965,18 @@ function Core.rank(kind, stats, env, valid, cfg)
                     score *= 1 - 0.002 * r
                     if onLane > 0 then score *= 0.5 end
                 elseif kind == "arena_gum_cannon" then
-                    local half = (stats.width or 4) / 2
                     for _, d in ipairs({ DIRS[1], DIRS[3] }) do
-                        local ahead, okA = roll(env.blocked, x, z, d[1], d[2], half * 0.75)
-                        local behind, okB = roll(env.blocked, x, z, -d[1], -d[2], half * 0.75)
-                        local span = math.max(ahead + behind, 8)
-                        -- Hordes walk about 14 studs wide. A ball crossing the path meets all of them,
-                        -- one rolling along it only those in its own narrow strip.
-                        local passes = (stats.speed or 22) / span * (2 / 14) -- per 2-stud lane point
-                        local strip = math.min((2 * half + 2) / 14, 1)
-                        local hits, worth, common = 0, 0, 0
-                        for _, p in ipairs(env.lane) do
-                            local dx, dz = p.x - x, p.z - z
-                            local along, side = dx * d[1] + dz * d[2], abs(dx * d[2] - dz * d[1])
-                            if side <= half + 1 and along <= ahead and along >= -behind then
-                                local with = math.min(abs(p.fx * d[1] + p.fz * d[2]), 1)
-                                local h = p.share * (strip * with + (1 - with)) * passes
-                                hits += h
-                                worth += h * env.ahead(p.D) -- the debuff lasts for the walk after the hit
-                                common += h * p.share
-                            end
+                        local s, D, span = gumLine(env, stats, x, z, d)
+                        local nearest = cfg.GUM_SPACING -- walking distance to the closest other ball
+                        for _, g in ipairs(s > 0 and gums or {}) do
+                            -- Spread them along the route. The debuff outlasts the walk from one ball to
+                            -- the next, so the hits still add up, and more of the route is covered.
+                            if g.D then nearest = math.min(nearest, abs(g.D - D)) end
+                            if abs((g.x - x) * d[2] - (g.z - z) * d[1]) < 6
+                                and abs((g.x - x) * d[1] + (g.z - z) * d[2]) < span then s *= 0.5 end
                         end
-                        if hits > 0 then
-                            local s = worth * math.min(1, 3 / hits) * ((okA and okB) and 1 or ((okA or okB) and 0.35 or 0.1))
-                            s *= common / hits -- where all enemies pass, not just one lane
-                            if span > 32 then s *= (32 / span) ^ 2 end
-                            -- Rolling through the base itself is too late to help.
-                            local offset, t0 = abs(x * d[2] - z * d[1]), -(x * d[1] + z * d[2])
-                            if offset < 10 and t0 <= ahead and t0 >= -behind then s *= 0.25 end
-                            -- Hits stack up to 5, so two balls over one narrow gap are fine, just not on one line.
-                            for _, g in ipairs(env.placed) do
-                                if g.kind == kind and abs((g.x - x) * d[2] - (g.z - z) * d[1]) < 3
-                                    and abs((g.x - x) * d[1] + (g.z - z) * d[2]) < span then s *= 0.6 end
-                            end
-                            if s > score then score, dir = s, d end
-                        end
+                        s *= 0.3 + 0.7 * nearest / cfg.GUM_SPACING
+                        if s > score then score, dir = s, d end
                     end
                     if onLane > 0 then score *= 0.8 end
                 end
