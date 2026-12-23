@@ -42,8 +42,9 @@ local CONFIG = {
     UNIT_RING = 15.4,             -- units stay within this many studs of the base (the "UNIT PLACEMENT" ring)
     UNIT_PATH_GAP = 3,            -- studs units keep away from the enemy path
     UNIT_KEEP_YEN = 0,            -- never go below this much Yen when placing units
-    -- Placement order. Decoys first: mines like to sit where decoys hold a crowd.
-    ORDER = { "arena_barricade", "arena_air_cannon", "arena_gum_cannon", "arena_lighthouse", "arena_mine" },
+    -- Placement order. Decoys first: mines like to sit where decoys hold a crowd,
+    -- and cannons push best over mines.
+    ORDER = { "arena_barricade", "arena_mine", "arena_gum_cannon", "arena_air_cannon", "arena_lighthouse" },
 }
 
 -- ===================== PLANNER (pure maths, no Roblox calls) =====================
@@ -773,7 +774,53 @@ end
 
 local DIRS = { { 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 } }
 
--- env: blocked, lane, T, units, placed{kind,x,z}, gapX, gapZ, reserved{cell}
+-- What the lanes look like seen from the base: for every lane point its walking distance (D),
+-- the share of all enemies using it and how much of your fire reaches it (k).
+-- env.ahead(D) = how much fire an enemy still walks through in the 40 studs after point D.
+local function laneProfile(env, dpsMax)
+    if env.ahead then return end
+    local top = 0
+    for _, p in ipairs(env.lane) do top = math.max(top, p.w) end
+    local sum, weight = {}, {}
+    for _, p in ipairs(env.lane) do
+        local r = sqrt(p.x * p.x + p.z * p.z)
+        local d = env.dist[idx(floor(p.x / 2), floor(p.z / 2))] or huge
+        p.D = d < huge and d / 5 or 999
+        p.share = p.w / math.max(top, 1e-6)
+        p.k = r <= 50 and 1 or (r <= 65 and 0.5 or 0.1)
+        if dpsMax > 0 then
+            local s = 0
+            for _, u in ipairs(env.units) do
+                if (u.x - p.x) ^ 2 + (u.z - p.z) ^ 2 <= u.range ^ 2 then s += u.dps end
+            end
+            p.k = 0.4 * p.k + 0.6 * s / dpsMax
+        end
+        local b = floor(p.D / 4)
+        sum[b] = (sum[b] or 0) + p.w * p.k
+        weight[b] = (weight[b] or 0) + p.w
+    end
+    env.ahead = function(D)
+        local b, total = floor(D / 4), 0
+        for n = math.max(0, b - 9), b do total += weight[n] and sum[n] / weight[n] or 0 end
+        return total / 10
+    end
+end
+
+-- How far a gumball rolls before it bounces, and whether it bounces at all.
+local function roll(blocked, x, z, dx, dz, half)
+    local t = 1
+    while t < 60 do
+        for _, side in ipairs({ -half, 0, half }) do
+            local cx, cz = floor((x + dx * t + dz * side) / 2), floor((z + dz * t + dx * side) / 2)
+            if not inside(cx, cz) then return t, false end
+            if blocked[idx(cx, cz)] then return t, true end
+        end
+        t += 1
+    end
+    return t, false
+end
+
+-- env: blocked, dist, lane, T, units, placed{kind,x,z}, gapX, gapZ, reserved{cell}
 -- valid(kind,x,z) says whether the spot is legal and unoccupied right now.
 function Core.rank(kind, stats, env, valid, cfg)
     local dpsMax = 0
@@ -792,6 +839,15 @@ function Core.rank(kind, stats, env, valid, cfg)
         return c
     end
     for _, p in ipairs(env.lane) do p.c = p.c or cover(p.x, p.z) end
+    if kind == "arena_gum_cannon" or kind == "arena_air_cannon" then
+        laneProfile(env, dpsMax)
+        for _, p in ipairs(env.lane) do
+            p.mines = 0
+            for _, d in ipairs(env.placed) do
+                if d.kind == "arena_mine" and (d.x - p.x) ^ 2 + (d.z - p.z) ^ 2 <= 64 then p.mines = math.min(p.mines + 1, 2) end
+            end
+        end
+    end
 
     local out = {}
     local count = 0
@@ -831,22 +887,32 @@ function Core.rank(kind, stats, env, valid, cfg)
                     end
                 elseif kind == "arena_air_cannon" then
                     local len, half = stats.length or 28, (stats.width or 16) / 2
+                    local where = 0
                     for _, d in ipairs(DIRS) do
-                        local s = 0
+                        local s, far, seen = 0, 0, 0
                         for _, p in ipairs(env.lane) do
                             local dx, dz = p.x - x, p.z - z
                             local along, side = dx * d[1] + dz * d[2], abs(dx * d[2] - dz * d[1])
                             if along > 0 and along <= len and side <= half then
                                 local against = -(p.fx * d[1] + p.fz * d[2]) -- pushing them back, not forward
-                                if against ~= 0 and clear(env.blocked, x, z, p.x, p.z) then s += p.w * against * p.c end
+                                if against ~= 0 and clear(env.blocked, x, z, p.x, p.z) then
+                                    -- Right at the base a push comes too late; over mines it pays twice.
+                                    local value = p.share * p.share * against * p.k * math.clamp((p.D - 12) / 25, 0.15, 1)
+                                    s += value * (1 + 0.25 * (p.mines or 0))
+                                    if against > 0 then far += p.D * p.share; seen += p.share end
+                                end
                             end
                         end
-                        if s > score then score, dir = s, d end
+                        if s > score then score, dir, where = s, d, far / math.max(seen, 1e-6) end
                     end
                     for _, d in ipairs(env.placed) do
-                        if d.kind == kind and (d.x - x) ^ 2 + (d.z - z) ^ 2 < 64 then score *= 0.7 end
+                        if d.kind == kind then
+                            if (d.x - x) ^ 2 + (d.z - z) ^ 2 < 256 then score *= 0.5 end
+                            local D = env.dist[idx(floor(d.x / 2), floor(d.z / 2))] or huge
+                            if abs(D / 5 - where) < 20 then score *= 0.6 end
+                        end
                     end
-                    if onLane > 0 then score *= 0.8 end
+                    if onLane > 0 then score *= 0.5 end -- beside the path, not in it
                 elseif kind == "arena_lighthouse" then
                     local range = 52 + (stats.range_bonus or 0)
                     for _, p in ipairs(env.lane) do
@@ -857,28 +923,39 @@ function Core.rank(kind, stats, env, valid, cfg)
                 elseif kind == "arena_gum_cannon" then
                     local half = (stats.width or 4) / 2
                     for _, d in ipairs({ DIRS[1], DIRS[3] }) do
-                        local ends, bounded = {}, 0
-                        for _, sgn in ipairs({ 1, -1 }) do
-                            local t = 2
-                            while t < 52 do
-                                local cx, cz = floor((x + d[1] * sgn * t) / 2), floor((z + d[2] * sgn * t) / 2)
-                                if env.blocked[idx(cx, cz)] then bounded += 1; break end
-                                t += 2
-                            end
-                            table.insert(ends, t)
-                        end
-                        local s = 0
+                        local ahead, okA = roll(env.blocked, x, z, d[1], d[2], half * 0.75)
+                        local behind, okB = roll(env.blocked, x, z, -d[1], -d[2], half * 0.75)
+                        local span = math.max(ahead + behind, 8)
+                        -- Hordes walk about 14 studs wide. A ball crossing the path meets all of them,
+                        -- one rolling along it only those in its own narrow strip.
+                        local passes = (stats.speed or 22) / span * (2 / 14) -- per 2-stud lane point
+                        local strip = math.min((2 * half + 2) / 14, 1)
+                        local hits, worth, common = 0, 0, 0
                         for _, p in ipairs(env.lane) do
                             local dx, dz = p.x - x, p.z - z
                             local along, side = dx * d[1] + dz * d[2], abs(dx * d[2] - dz * d[1])
-                            if side <= half + 1 and along <= ends[1] and along >= -ends[2] then s += p.w * p.c end
+                            if side <= half + 1 and along <= ahead and along >= -behind then
+                                local with = math.min(abs(p.fx * d[1] + p.fz * d[2]), 1)
+                                local h = p.share * (strip * with + (1 - with)) * passes
+                                hits += h
+                                worth += h * env.ahead(p.D) -- the debuff lasts for the walk after the hit
+                                common += h * p.share
+                            end
                         end
-                        -- A short bounce between two walls crosses the lane more often.
-                        s = s / math.max(ends[1] + ends[2], 12) * (bounded == 2 and 1 or (bounded == 1 and 0.35 or 0.1))
-                        for _, g in ipairs(env.placed) do
-                            if g.kind == kind and abs((g.x - x) * d[2] - (g.z - z) * d[1]) < 6 then s *= 0.5 end
+                        if hits > 0 then
+                            local s = worth * math.min(1, 3 / hits) * ((okA and okB) and 1 or ((okA or okB) and 0.35 or 0.1))
+                            s *= common / hits -- where all enemies pass, not just one lane
+                            if span > 32 then s *= (32 / span) ^ 2 end
+                            -- Rolling through the base itself is too late to help.
+                            local offset, t0 = abs(x * d[2] - z * d[1]), -(x * d[1] + z * d[2])
+                            if offset < 10 and t0 <= ahead and t0 >= -behind then s *= 0.25 end
+                            -- Hits stack up to 5, so two balls over one narrow gap are fine, just not on one line.
+                            for _, g in ipairs(env.placed) do
+                                if g.kind == kind and abs((g.x - x) * d[2] - (g.z - z) * d[1]) < 3
+                                    and abs((g.x - x) * d[1] + (g.z - z) * d[2]) < span then s *= 0.6 end
+                            end
+                            if s > score then score, dir = s, d end
                         end
-                        if s > score then score, dir = s, d end
                     end
                     if onLane > 0 then score *= 0.8 end
                 end
@@ -1324,8 +1401,9 @@ local function battlefield(s, plan)
         local r = s.arena:GetAttribute("_routes")
         if routesAreFresh(s, r) then text = r end
     end
-    local lane, T = Core.traffic(blocked, Core.distances(blocked), s.doors, s.ox, s.oz, text)
-    return { blocked = blocked, lane = lane, T = T, units = s.units, placed = s.placed, reserved = {} }
+    local dist = Core.distances(blocked)
+    local lane, T = Core.traffic(blocked, dist, s.doors, s.ox, s.oz, text)
+    return { blocked = blocked, dist = dist, lane = lane, T = T, units = s.units, placed = s.placed, reserved = {} }
 end
 local function reserveWalls(env, walls)
     for _, w in ipairs(walls) do for _, c in ipairs(w.cells) do env.reserved[idx(c[1], c[2])] = true end end
