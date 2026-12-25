@@ -3,7 +3,9 @@
      Execute it, then use the switches in the window.
      Auto defense   places walls and defenses, then rebuilds broken walls between waves
      Auto units     places your equipped units in one tight group in front of the base,
-                    beside the enemy path. This spends Yen. It never upgrades or sells.
+                    beside the enemy path. This spends Yen. It never sells.
+     Auto upgrade   upgrades the units you have placed, best damage per Yen first. Spends Yen.
+     Anti AFK       always on from the moment you execute, no switch.
      Switching off stops; whatever is already placed stays.
      Left Alt hides or shows the window. ]]
 
@@ -44,6 +46,9 @@ local CONFIG = {
     UNIT_RING = 15.4,             -- units stay within this many studs of the base (the "UNIT PLACEMENT" ring)
     UNIT_PATH_GAP = 3,            -- studs units keep away from the enemy path
     UNIT_KEEP_YEN = 0,            -- never go below this much Yen when placing units
+    UPGRADE_KEEP_YEN = 0,         -- never go below this much Yen when upgrading units
+    UPGRADE_WALL_RESERVE = 20000, -- with no free walls left, upgrades leave the next wall's price alone, up to this much
+    FARM_WAVES = 8,               -- farm upgrades that pay for themselves within this many waves go first
     -- Placement order. Decoys first: mines like to sit where decoys hold a crowd,
     -- and cannons push best over mines.
     ORDER = { "arena_barricade", "arena_mine", "arena_gum_cannon", "arena_air_cannon", "arena_lighthouse" },
@@ -1141,6 +1146,25 @@ local NAMES = { arena_barricade = "Decoy", arena_air_cannon = "Air Cannon", aren
 local shared_env = getgenv and getgenv() or _G
 if shared_env.__StadiumPlanner then pcall(shared_env.__StadiumPlanner) end
 
+-- Anti AFK: always on, no switch. Roblox kicks after 20 idle minutes, but reports idling after 2,
+-- so a right click at that moment resets the clock. Stays on after the window is closed.
+do
+    if shared_env.__StadiumAfk then pcall(function() shared_env.__StadiumAfk:Disconnect() end) end -- never two at once
+    local warned = false
+    local ok, err = pcall(function()
+        local vu = game:GetService("VirtualUser")
+        shared_env.__StadiumAfk = LP.Idled:Connect(function()
+            local clicked, why = pcall(function()
+                vu:Button2Down(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+                task.wait(1)
+                vu:Button2Up(Vector2.new(0, 0), workspace.CurrentCamera.CFrame)
+            end)
+            if not clicked and not warned then warned = true; warn("[Planner] Anti AFK click failed: " .. tostring(why)) end
+        end)
+    end)
+    if ok then print("[Planner] Anti AFK is on.") else warn("[Planner] Anti AFK couldn't start: " .. tostring(err)) end
+end
+
 -- Every switch runs in its own thread with its own stop signal and status line.
 local closed = false
 local window
@@ -1262,6 +1286,9 @@ local function wallFund()
     end
     return total + CONFIG.WALL_KEEP_YEN
 end
+local defenseOn = function() return false end -- set once the switches exist
+local wallPending = false -- a wall of any kind broke and isn't back yet
+local unitFund = 0 -- price of the unit Auto units wants next; upgrades leave it alone
 local paidWalls, paidYen = 0, 0
 -- Places one wall and waits until both the wall and your stock have updated.
 local requestWall
@@ -1976,6 +2003,7 @@ local function keepRebuilding()
             local up = standingWalls()
             for w in pairs(known) do if not up[w] then brokenAt, routeTries = brokenAt or os.clock(), 0 end end
             known = up
+            if brokenAt then wallPending = true end
             local overdue = brokenAt ~= nil and os.clock() - brokenAt >= CONFIG.REPAIR_WAIT
             -- An unfinished ring gets another go every few seconds, a bit less often deep into a wave.
             local pause = (clear or os.clock() < freshUntil) and 0 or 6
@@ -1989,6 +2017,7 @@ local function keepRebuilding()
             checked = state()
             unfinished, retryAt = ringOpen, os.clock() + 6
             if not unfinished and routeTries < 5 and routeBroken() then unfinished, routeTries = true, routeTries + 1 end
+            wallPending = unfinished
             if text and (walls > 0 or text ~= lastSaid) then say(text) end
             lastSaid = text
         end)
@@ -2005,9 +2034,9 @@ local radiusOf = {}
 -- How many copies the game really allows, learned from its refusals. Keyed by unit type.
 local learnedCap, guessedCap, suspected = {}, {}, {}
 
-local function refusalReason()
+local function refusalReason(upgrading)
     for _, text in ipairs(heard) do
-        if not text:find("upgrade", 1, true) then
+        if upgrading or not text:find("upgrade", 1, true) then
             for _, word in ipairs({ "unique", "of its kind", "limit", "maximum", "max ", "only place", "only have", "only be", "already placed" }) do
                 if text:find(word, 1, true) then return "limit" end
             end
@@ -2035,6 +2064,7 @@ local function isUnique(owned)
 end
 
 -- Your equipped units in slot order, with price, limit, range and hitbox.
+local unitPriceFix = {} -- raised when the server wants more for a unit than the game's data says
 local function loadout()
     local collection = G.GUIService.session and G.GUIService.session.collection
     local equipped = collection and collection.collection_profile_data and collection.collection_profile_data.equipped_units
@@ -2062,7 +2092,7 @@ local function loadout()
             end)
             if type(mul) ~= "number" or mul <= 0 then mul = 1 end
             table.insert(list, { uuid = slot.uuid, id = owned.unit_id, name = data.name or owned.unit_id, data = data,
-                cost = (data.cost or 0) * priceMul, cap = math.min(data.spawn_cap or huge, CONFIG.UNIT_COPIES, learnedCap[owned.unit_id] or huge, guessedCap[owned.unit_id] or huge),
+                cost = (data.cost or 0) * priceMul * (unitPriceFix[owned.unit_id] or 1), cap = math.min(data.spawn_cap or huge, CONFIG.UNIT_COPIES, learnedCap[owned.unit_id] or huge, guessedCap[owned.unit_id] or huge),
                 unique = isUnique(owned),
                 range = range * mul, early = (data.range or 0) * mul, dps = dmg / math.max(cd, 0.2),
                 r = radiusOf[owned.unit_id] or data.override_hitbox_radius or 1 })
@@ -2309,6 +2339,7 @@ local function autoUnits()
                 nextUnit = u
             end
         end
+        unitFund = nextUnit and nextUnit.cost + CONFIG.UNIT_KEEP_YEN or 0
         if not nextUnit then
             once(("Done: %d unit(s) placed. Checking again each wave."):format(total))
             task.wait(1)
@@ -2340,11 +2371,136 @@ local function autoUnits()
                     if guessed then guessedCap[id] = have else learnedCap[id] = have end
                     print(("[Planner] %s: the game allows %d, so no more of it."):format(nextUnit.name, have))
                 elseif why == "yen" then
+                    if yen() >= nextUnit.cost + CONFIG.UNIT_KEEP_YEN + wallFund() then unitPriceFix[id] = math.min((unitPriceFix[id] or 1) * 1.15, 4) end
                     task.wait(2)
                 else
                     print(("[Planner] %s not placed (%s), trying again next wave"):format(nextUnit.name, tostring(why)))
                 end
             end
+        end
+    end
+end
+
+-- ===================== UPGRADES =====================
+-- Damage per second at an upgrade level, from the game's unit data. Levels only list what changes.
+local function levelStats(data, level)
+    local dmg, cd, farm = data.damage or 0, data.attack_cooldown or 1, data.farm_amount or 0
+    for n = 1, level do
+        local up = data.upgrade[n]
+        if type(up) == "table" then dmg, cd, farm = up.damage or dmg, up.attack_cooldown or cd, up.farm_amount or farm end
+    end
+    return dmg / math.max(cd, 0.2), farm, dmg
+end
+
+-- My placed units that can still be upgraded, with what the next level costs and is worth.
+local function upgradable(priceFix)
+    local list = {}
+    local collection = G.GUIService.session and G.GUIService.session.collection
+    for _, m in ipairs(workspace._UNITS:GetChildren()) do
+        local st = m:FindFirstChild("_stats")
+        if st and CollectionService:HasTag(m, "player_units") and not CollectionService:HasTag(m, "minion_units")
+            and not CollectionService:HasTag(m, "player_drone_unit") and not CollectionService:HasTag(m, "dying_units") then
+            local function val(n) local v = st:FindFirstChild(n); return v and v.Value end
+            local id = val("id")
+            local data = id and not NAMES[id] and G.Units[id]
+            -- Units on the game's own auto-upgrade are left to the game.
+            if data and val("player") == LP and type(data.upgrade) == "table" and not data._defense and (m:GetAttribute("_auto_upgrade") == nil or LP:GetAttribute("_auto_upgrade_paused") == true) then
+                local level = val("upgrade") or 0
+                local info, isMax = data.upgrade[level + 1], data.upgrade[level + 1] == nil
+                pcall(function()
+                    local owned = collection:get_unit_by_uuid(val("uuid"))
+                    if owned then info, isMax = G.GUIService.get_next_upgrade_info(m, owned) end
+                end)
+                if not isMax and type(info) == "table" then
+                    local mul = 1
+                    pcall(function() mul = G.UnitServiceCore.calculate_upgrade_cost_multiplier(m, G.GUIService.session) end)
+                    if type(mul) ~= "number" then mul = 1 end
+                    mul *= priceFix[id] or 1
+                    local u = { m = m, id = id, name = data.name or id, level = level, cost = type(info.cost) == "number" and math.ceil(info.cost * mul) or nil,
+                        worth = 0, payback = huge }
+                    -- Traits and buffs scale every level alike: compare what it has now with the plain numbers.
+                    local dps, farm, dmg = levelStats(data, level)
+                    local boost = dmg > 0 and (val("damage") or 0) > 0 and val("damage") / dmg or 1
+                    local farmBoost = farm > 0 and (val("farm_amount") or 0) > 0 and val("farm_amount") / farm or 1
+                    local total = 0
+                    -- A weak level can lead to a strong one, so look a few levels ahead.
+                    for n = level + 1, math.min(#data.upgrade, level + 4) do
+                        local price = n == level + 1 and u.cost or (data.upgrade[n].cost or 0) * mul
+                        total += price or 0
+                        local d2, f2 = levelStats(data, n)
+                        if total > 0 then
+                            u.worth = math.max(u.worth, (d2 - dps) * boost / total)
+                            if f2 > farm then u.payback = math.min(u.payback, total / ((f2 - farm) * farmBoost)) end
+                        end
+                    end
+                    table.insert(list, u)
+                end
+            end
+        end
+    end
+    -- Farms that soon pay for themselves, then the most damage per Yen, then the cheapest.
+    table.sort(list, function(a, b)
+        local fa, fb = a.payback <= CONFIG.FARM_WAVES, b.payback <= CONFIG.FARM_WAVES
+        if fa ~= fb then return fa end
+        if fa and a.payback ~= b.payback then return a.payback < b.payback end
+        if not fa and a.worth ~= b.worth then return a.worth > b.worth end
+        return (a.cost or huge) < (b.cost or huge)
+    end)
+    return list
+end
+
+-- Yen that walls and new units need more than upgrades do.
+local function upgradeReserve()
+    local keep = wallFund()
+    local count, price = wallStock()
+    if defenseOn() and CONFIG.BUY_WALLS and count <= 0 and price and price <= CONFIG.WALL_MAX_PRICE then
+        -- The full price while a wall is down, otherwise only a limited sum for the next one.
+        keep = math.max(keep, (wallPending and price or math.min(price, CONFIG.UPGRADE_WALL_RESERVE)) + CONFIG.WALL_KEEP_YEN)
+    end
+    return CONFIG.UPGRADE_KEEP_YEN + keep + unitFund
+end
+
+local function autoUpgrade()
+    local wave, total, lastSaid = value("_wave_num"), 0, nil
+    local priceFix, waitUntil, refusals = {}, {}, {}
+    local function once(text) if text ~= lastSaid then lastSaid = text; say(text) end end
+    while not halted() do
+        if gameFinished() or (value("_wave_num") or 0) < (wave or 0) then return end -- over, or already restarted
+        wave = value("_wave_num")
+        local pick, resting = nil, false
+        for _, u in ipairs(upgradable(priceFix)) do
+            if os.clock() < (waitUntil[u.m] or 0) then resting = true elseif not pick then pick = u end
+        end
+        if acting then
+            task.wait(0.5) -- walls or units are being placed: don't spend their Yen meanwhile
+        elseif not pick then
+            once(resting and ("%d upgrade(s) bought. The game refused the rest for now, trying again soon."):format(total)
+                or ("%d upgrade(s) bought. Nothing left to upgrade right now."):format(total))
+            task.wait(1)
+        elseif yen() - (pick.cost or 1) < upgradeReserve() then
+            local keep = upgradeReserve() - CONFIG.UPGRADE_KEEP_YEN
+            once(("%d upgrade(s) bought. Saving for %s level %d (%s Yen%s)."):format(total, pick.name, pick.level + 1, pick.cost and tostring(pick.cost) or "?",
+                keep > 0 and (", after %d for walls or new units"):format(keep) or ""))
+            task.wait(0.5)
+        else
+            local function level() local v = pick.m:FindFirstChild("_stats"); v = v and v:FindFirstChild("upgrade"); return v and v.Value or 0 end
+            table.clear(heard)
+            local ok = invoke("upgrade_unit_ingame", pick.m)
+            -- Wait for the new level to arrive, so the same one isn't bought twice.
+            local up = waitFor(ok and 2 or 0.5, function() return level() > pick.level end)
+            if ok or up then
+                total += 1
+                refusals[pick.m] = nil
+                once(("%d upgrade(s) bought. Last: %s to level %d."):format(total, pick.name, pick.level + 1))
+            elseif pick.m.Parent then
+                local n = (refusals[pick.m] or 0) + 1
+                refusals[pick.m] = n
+                -- It may cost more than the game's data says: ask again once there's clearly more Yen.
+                if refusalReason(true) == "yen" then priceFix[pick.id] = math.min((priceFix[pick.id] or 1) * 1.15, 4) end
+                waitUntil[pick.m] = os.clock() + math.min(2 ^ n, 60)
+                if n == 1 then print(("[Planner] %s not upgraded (%s), trying again later"):format(pick.name, tostring(heard[1] or "the server said no"))) end
+            end
+            task.wait(CONFIG.ACTION_DELAY)
         end
     end
 end
@@ -2422,7 +2578,7 @@ local defense = newFeature("Auto defense", function()
                 while not halted() and not gameFinished() and (value("_wave_num") or 0) >= wave do task.wait(1) end
             end
         end)
-        ringNeedsYen = 0 -- nobody is saving for walls any more
+        ringNeedsYen, wallPending = 0, false -- nobody is saving for walls any more
         if not ok then error(err, 0) end
     end, function()
         -- Last match's walls and entrance are gone: plan from scratch.
@@ -2431,8 +2587,17 @@ local defense = newFeature("Auto defense", function()
 end)
 -- Settles a little longer than the defense, so units are placed around the finished route.
 local units = newFeature("Auto units", function()
-    eachMatch(6, autoUnits, function() learnedCap = {} end)
+    local ok, err = pcall(eachMatch, 6, function()
+        local fine, why = pcall(autoUnits)
+        unitFund = 0
+        if not fine then error(why, 0) end
+    end, function() learnedCap = {} end)
+    unitFund = 0 -- nobody is saving for units any more
+    if not ok then error(err, 0) end
 end)
+
+local upgrades = newFeature("Auto upgrade", function() eachMatch(6, autoUpgrade, function() end) end)
+defenseOn = function() return defense.wanted == true end
 
 -- Pinned to the exact WindUI version (1.6.66) this was written against.
 local WINDUI = "https://raw.githubusercontent.com/Footagesus/WindUI/d2c9bac5f96f997418d680d19cb759892542e492/dist/main.lua"
@@ -2489,8 +2654,9 @@ tab:Toggle({ Title = "Pay for walls", Value = CONFIG.BUY_WALLS, Callback = funct
     end,
     Desc = "When your free walls run out, Auto defense spends Yen to replace destroyed walls. Each one costs more than the last." })
 addSwitch(units, "Places your equipped units in a tight group in front of the base, off the enemy path. Spends Yen.")
+addSwitch(upgrades, "Upgrades your placed units, best damage per Yen first. Broken walls and new units come before it.")
 window:SelectTab(1)
 -- Carry on where the user left off. Defense goes first so the units are placed around its route.
-for _, feature in ipairs({ defense, units }) do
+for _, feature in ipairs({ defense, units, upgrades }) do
     if saved[feature.name] then feature.set(true) end
 end
