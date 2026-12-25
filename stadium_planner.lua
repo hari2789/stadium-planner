@@ -1764,11 +1764,21 @@ local function lengthenRoute(plan)
     return placed, first.length, last and last.length or first.length
 end
 
+-- A kind the game refused everywhere rests for a while before it's tried again.
+local restUntil, restFor = {}, {}
+local function defenseWaiting()
+    if not CONFIG.PLACE_DEFENSES then return false end
+    for _, kind in ipairs(CONFIG.ORDER) do
+        if os.clock() >= (restUntil[kind] or 0) and defenseStock(kind) > 0 then return true end
+    end
+    return false
+end
+
 local function placeDefenses(plan)
     local tally = {}
     for _, kind in ipairs(CONFIG.ORDER) do
         local refused, done = {}, 0
-        for _ = 1, 20 do
+        for _ = 1, os.clock() >= (restUntil[kind] or 0) and 20 or 0 do
             local left, d = defenseStock(kind)
             if left <= 0 or not d then break end
             -- Re-read the map every time: teammates are placing too.
@@ -1800,10 +1810,13 @@ local function placeDefenses(plan)
                 end
             end
             if not success then
-                print("[Planner] no accepted spot for " .. NAMES[kind])
+                restFor[kind] = math.min((restFor[kind] or 5) * 2, 60)
+                restUntil[kind] = os.clock() + restFor[kind]
+                print(("[Planner] no accepted spot for %s, trying again in %d s"):format(NAMES[kind], restFor[kind]))
                 break
             end
             done += 1
+            restFor[kind] = nil
         end
         if done > 0 then table.insert(tally, done .. " " .. NAMES[kind]) end
     end
@@ -1835,7 +1848,9 @@ local function outerText(n, before, after)
     return (" %d outer wall(s): enemies now walk the last %d studs together instead of %d."):format(n, after, before)
 end
 
+local lastPlan = nil -- the ring in use, so later defenses keep clear of its walls and entrance
 local function placeAll()
+    restUntil, restFor = {}, {}
     say("Planning and placing...")
     local plan, walls, why = nil, 0, nil
     if CONFIG.PLACE_WALLS then
@@ -1849,6 +1864,7 @@ local function placeAll()
         say("Looking for a longer route...")
         extra, before, after = lengthenRoute(plan)
     end
+    lastPlan = plan
     say("Placing defenses...")
     doing("placing defenses")
     local tally = CONFIG.PLACE_DEFENSES and placeDefenses(plan) or {}
@@ -1973,13 +1989,24 @@ local function rebuild()
         text = (text and text .. " " or "") .. ("%d route wall(s) added; the walk is now %d studs."):format(extra, after)
     end
     if outer > 0 then text = (text or "") .. outerText(outer, joined, joins) end
-    return walls + outer + extra, text and text .. paidText()
+    return walls + outer + extra, text and text .. paidText(), plan
 end
 
 local function standingWalls()
     local set = {}
     for _, w in ipairs(tostring(workspace._arena:GetAttribute("_walls") or ""):split(";")) do if w ~= "" then set[w] = true end end
     return set
+end
+
+-- The defense bar can fill up after the first round: it may still show last match's numbers when a
+-- new one starts, a spot may have been blocked, or a defense was used up. Place those as they come.
+local function topUpDefenses()
+    if not defenseWaiting() then return end
+    local tally = exclusive(function()
+        doing("placing defenses")
+        return placeDefenses(lastPlan)
+    end)
+    if #tally > 0 then say("Placed " .. table.concat(tally, ", ") .. ".") end
 end
 
 -- Best between waves: no enemies left, or the wave number just changed. With Auto Hordes the field
@@ -1995,6 +2022,8 @@ local function keepRebuilding()
         local now = value("_wave_num")
         if gameFinished() or (now or 0) < (wave or 0) then return end -- over, or already restarted
         if now ~= wave then wave, waveChanged = now, true end
+        local placed, problem = pcall(topUpDefenses)
+        if not placed and not halted() then print("[Planner] placing defenses failed, will try again: " .. tostring(problem)); task.wait(4) end
         local ok, err = pcall(function()
             local clear = fieldClear()
             if clear and not wasClear then waveChanged = true end -- the field just emptied: check the walls
@@ -2013,7 +2042,8 @@ local function keepRebuilding()
             local function state() return tostring(workspace._arena:GetAttribute("_walls")) .. "#" .. wallStock() .. tostring(canGetWall()) end
             if not waveChanged and not again and not overdue and state() == checked then return end
             waveChanged, brokenAt = false, nil
-            local walls, text = exclusive(rebuild)
+            local walls, text, plan = exclusive(rebuild)
+            lastPlan = plan or lastPlan
             checked = state()
             unfinished, retryAt = ringOpen, os.clock() + 6
             if not unfinished and routeTries < 5 and routeBroken() then unfinished, routeTries = true, routeTries + 1 end
@@ -2575,7 +2605,7 @@ local defense = newFeature("Auto defense", function()
                 keepRebuilding()
             else
                 local wave = value("_wave_num") or 0
-                while not halted() and not gameFinished() and (value("_wave_num") or 0) >= wave do task.wait(1) end
+                while not halted() and not gameFinished() and (value("_wave_num") or 0) >= wave do task.wait(1); pcall(topUpDefenses) end
             end
         end)
         ringNeedsYen, wallPending = 0, false -- nobody is saving for walls any more
