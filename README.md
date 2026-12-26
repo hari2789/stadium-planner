@@ -7,7 +7,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/hari2789/stadium-plan
 ```
 
 Settings are in the `CONFIG` table near the top of `stadium_planner.lua`.
-Left Alt hides or shows the window.
+The window starts hidden. Left Alt or the shield icon on screen shows and hides it.
 
 The switches in the window are remembered in `StadiumPlanner_switches.txt` in the executor's
 workspace folder. Anything left on starts again as soon as the script is executed.

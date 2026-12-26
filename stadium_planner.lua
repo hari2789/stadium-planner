@@ -7,10 +7,11 @@
      Auto upgrade   upgrades the units you have placed, best damage per Yen first. Spends Yen.
      Anti AFK       always on from the moment you execute, no switch.
      Switching off stops; whatever is already placed stays.
-     Left Alt hides or shows the window. ]]
+     The window starts hidden: Left Alt or the shield icon on screen shows and hides it. ]]
 
 local CONFIG = {
     WINDOW_KEY = Enum.KeyCode.LeftAlt, -- hide / show the window
+    START_HIDDEN = true,          -- keep the window hidden until you open it
     LOAD_WAIT = 120,              -- seconds to wait for the match to finish loading
     PLACE_WALLS = true,
     PLACE_DEFENSES = true,
@@ -2637,6 +2638,8 @@ if not loaded or type(WindUI) ~= "table" then
     shutDown()
     return
 end
+local function menuVisible(on) pcall(function() WindUI.ScreenGui.Enabled = on end) end
+if CONFIG.START_HIDDEN then menuVisible(false) end -- no flash while it's being built
 window = WindUI:CreateWindow({
     Title = "Stadium Planner",
     Author = "Heaven's Stadium",
@@ -2647,7 +2650,21 @@ window = WindUI:CreateWindow({
     MinSize = Vector2.new(420, 260),
     SideBarWidth = 140,
     ToggleKey = CONFIG.WINDOW_KEY,
+    -- The on-screen icon, for phones and tablets but shown on PC too. Drag it by its handle.
+    OpenButton = { Icon = "shield", OnlyIcon = true, OnlyMobile = false, Position = UDim2.new(0, 60, 0.35, 0) },
 })
+-- WindUI's icon only opens the window and hides meanwhile. Make it stay and close the window too.
+pcall(function()
+    local open = window.Open
+    window.Open = function(self, ...)
+        if self.Closed == false then return self:Close() end
+        return open(self, ...)
+    end
+    window:OnOpen(function()
+        task.wait(0.2) -- WindUI hides the icon just after this
+        if not window.Destroyed then window.OpenButtonMain:Visible(true) end
+    end)
+end)
 window:OnDestroy(shutDown)
 local tab = window:Tab({ Title = "Defense", Icon = "shield" })
 -- Switch positions are remembered in the executor's workspace folder, one "name=on" line each.
@@ -2690,3 +2707,16 @@ window:SelectTab(1)
 for _, feature in ipairs({ defense, units, upgrades }) do
     if saved[feature.name] then feature.set(true) end
 end
+-- Last, so the switches above don't wait for it. WindUI opens the window by itself first.
+task.spawn(function()
+    task.wait(0.3)
+    if closed then return end
+    if CONFIG.START_HIDDEN then
+        pcall(function() if not window.Closed then window:Close() end end)
+        task.wait(0.6)
+        menuVisible(true)
+        print("[Planner] The menu is hidden. Press Left Alt or tap the shield icon to open it.")
+    else
+        pcall(function() window.OpenButtonMain:Visible(true) end)
+    end
+end)
