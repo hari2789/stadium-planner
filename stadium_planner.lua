@@ -2654,7 +2654,7 @@ window = WindUI:CreateWindow({
     SideBarWidth = 140,
     ToggleKey = CONFIG.WINDOW_KEY,
     -- The on-screen icon, for phones and tablets but shown on PC too.
-    OpenButton = { Icon = "shield", OnlyIcon = true, OnlyMobile = false, Draggable = false, Scale = CONFIG.ICON_SCALE,
+    OpenButton = { Icon = "shield", OnlyIcon = true, OnlyMobile = false, Scale = CONFIG.ICON_SCALE,
         Position = UDim2.new(0, 60, 0.35, 0) },
 })
 -- WindUI's icon only opens the window and hides meanwhile. Make it stay and close the window too.
@@ -2671,7 +2671,15 @@ pcall(function()
         if not window.Destroyed then window.OpenButtonMain:Visible(true) end
     end)
 end)
--- The whole icon can be dragged (WindUI only offers a separate handle, switched off above).
+-- Only the shield: hide WindUI's drag handle and divider, the only plain frames in the button.
+-- (Its own Draggable = false setting is ignored in this version.)
+local onlyShield, shieldError = pcall(function()
+    for _, part in ipairs(window.OpenButtonMain.Button:GetChildren()) do
+        if part:IsA("Frame") then part.Visible = false end
+    end
+end)
+if not onlyShield then warn("[Planner] couldn't hide the icon's drag handle: " .. tostring(shieldError)) end
+-- The whole icon can be dragged instead.
 local canDrag, dragError = pcall(function()
     local input = game:GetService("UserInputService")
     local button = window.OpenButtonMain.Button
