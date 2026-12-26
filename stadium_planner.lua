@@ -2658,13 +2658,17 @@ window = WindUI:CreateWindow({
         Position = UDim2.new(0, 60, 0.35, 0) },
 })
 -- WindUI's icon only opens the window and hides meanwhile. Make it stay and close the window too.
-local draggedAt = -huge -- when the icon was last let go after a drag: that isn't a tap
+local dragged = false -- the icon's latest press moved it, so the click that comes with it isn't a tap
 pcall(function()
     local open = window.Open
     window.Open = function(self, ...)
-        if os.clock() - draggedAt < 0.15 then return end
+        if dragged then return end -- only the icon's click gets here, the key uses Toggle below
         if self.Closed == false then return self:Close() end
         return open(self, ...)
+    end
+    window.Toggle = function(self)
+        if self.Closed == false then return self:Close() end
+        return open(self)
     end
     window:OnOpen(function()
         task.wait(0.2) -- WindUI hides the icon just after this
@@ -2684,11 +2688,26 @@ local canDrag, dragError = pcall(function()
     local input = game:GetService("UserInputService")
     local button = window.OpenButtonMain.Button
     local holder = button.Parent
-    local held, from, x0, y0, moved = nil, nil, 0, 0, false
+    local held, from, x0, y0 = nil, nil, 0, 0
+    -- Its place is remembered as a share of the screen, so it also fits another window size or device.
+    local ICON_FILE = "StadiumPlanner_icon.txt"
+    pcall(function()
+        if isfile and not isfile(ICON_FILE) then return end
+        local x, y = string.match(readfile(ICON_FILE), "^([%d%.]+) ([%d%.]+)")
+        x, y = tonumber(x), tonumber(y)
+        if x and y then holder.Position = UDim2.new(math.clamp(x, 0.03, 0.97), 0, math.clamp(y, 0.06, 0.94), 0) end
+    end)
+    local function rememberPlace()
+        local screen, p = workspace.CurrentCamera.ViewportSize, holder.Position
+        local ok, err = pcall(function()
+            writefile(ICON_FILE, ("%.4f %.4f"):format(p.X.Scale + p.X.Offset / screen.X, p.Y.Scale + p.Y.Offset / screen.Y))
+        end)
+        if not ok then warn("[Planner] couldn't save the icon's place: " .. tostring(err)) end
+    end
     table.insert(iconListeners, button.TextButton.InputBegan:Connect(function(i)
         if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
         local screen, p = workspace.CurrentCamera.ViewportSize, holder.Position
-        held, from, moved = i, i.Position, false
+        held, from, dragged = i, i.Position, false
         x0, y0 = p.X.Scale * screen.X + p.X.Offset, p.Y.Scale * screen.Y + p.Y.Offset
     end))
     table.insert(iconListeners, input.InputChanged:Connect(function(i)
@@ -2697,16 +2716,16 @@ local canDrag, dragError = pcall(function()
         if held.UserInputType == Enum.UserInputType.Touch and i ~= held then return end
         if held.UserInputType ~= Enum.UserInputType.Touch and i.UserInputType ~= Enum.UserInputType.MouseMovement then return end
         local dx, dy = i.Position.X - from.X, i.Position.Y - from.Y
-        if not moved and dx * dx + dy * dy < 64 then return end -- a tap is never perfectly still
-        moved = true
+        if not dragged and dx * dx + dy * dy < 64 then return end -- a tap is never perfectly still
+        dragged = true
         local screen, half = workspace.CurrentCamera.ViewportSize, holder.AbsoluteSize
         local mx, my = math.max(half.X / 2, 10), math.max(half.Y / 2, 10)
         holder.Position = UDim2.new(0, math.clamp(x0 + dx, mx, math.max(screen.X - mx, mx)), 0, math.clamp(y0 + dy, my, math.max(screen.Y - my, my)))
     end))
     table.insert(iconListeners, input.InputEnded:Connect(function(i)
         if not held or i ~= held and i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
-        if moved then draggedAt = os.clock() end
         held = nil
+        if dragged then rememberPlace() end
     end))
 end)
 if not canDrag then warn("[Planner] the icon can't be dragged: " .. tostring(dragError)) end
