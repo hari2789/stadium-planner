@@ -11,6 +11,7 @@
 
 local CONFIG = {
     WINDOW_KEY = Enum.KeyCode.LeftAlt, -- hide / show the window
+    ICON_SCALE = 1.3,             -- size of the on-screen icon (1 = WindUI's normal size)
     START_HIDDEN = true,          -- keep the window hidden until you open it
     LOAD_WAIT = 120,              -- seconds to wait for the match to finish loading
     PLACE_WALLS = true,
@@ -1182,9 +1183,11 @@ local function say(text)
     local run = runs[coroutine.running()]
     if run then show(run.feature, text) end
 end
-local listeners
+local listeners -- the game's messages; empty means refusals can't be explained
+local iconListeners = {}
 local function shutDown()
     for _, c in ipairs(listeners or {}) do pcall(function() c:Disconnect() end) end
+    for _, c in ipairs(iconListeners) do pcall(function() c:Disconnect() end) end
     if closed then return end
     closed = true
     if shared_env.__StadiumPlanner == shutDown then shared_env.__StadiumPlanner = nil end
@@ -2650,13 +2653,16 @@ window = WindUI:CreateWindow({
     MinSize = Vector2.new(420, 260),
     SideBarWidth = 140,
     ToggleKey = CONFIG.WINDOW_KEY,
-    -- The on-screen icon, for phones and tablets but shown on PC too. Drag it by its handle.
-    OpenButton = { Icon = "shield", OnlyIcon = true, OnlyMobile = false, Position = UDim2.new(0, 60, 0.35, 0) },
+    -- The on-screen icon, for phones and tablets but shown on PC too.
+    OpenButton = { Icon = "shield", OnlyIcon = true, OnlyMobile = false, Draggable = false, Scale = CONFIG.ICON_SCALE,
+        Position = UDim2.new(0, 60, 0.35, 0) },
 })
 -- WindUI's icon only opens the window and hides meanwhile. Make it stay and close the window too.
+local draggedAt = -huge -- when the icon was last let go after a drag: that isn't a tap
 pcall(function()
     local open = window.Open
     window.Open = function(self, ...)
+        if os.clock() - draggedAt < 0.15 then return end
         if self.Closed == false then return self:Close() end
         return open(self, ...)
     end
@@ -2665,6 +2671,37 @@ pcall(function()
         if not window.Destroyed then window.OpenButtonMain:Visible(true) end
     end)
 end)
+-- The whole icon can be dragged (WindUI only offers a separate handle, switched off above).
+local canDrag, dragError = pcall(function()
+    local input = game:GetService("UserInputService")
+    local button = window.OpenButtonMain.Button
+    local holder = button.Parent
+    local held, from, x0, y0, moved = nil, nil, 0, 0, false
+    table.insert(iconListeners, button.TextButton.InputBegan:Connect(function(i)
+        if i.UserInputType ~= Enum.UserInputType.MouseButton1 and i.UserInputType ~= Enum.UserInputType.Touch then return end
+        local screen, p = workspace.CurrentCamera.ViewportSize, holder.Position
+        held, from, moved = i, i.Position, false
+        x0, y0 = p.X.Scale * screen.X + p.X.Offset, p.Y.Scale * screen.Y + p.Y.Offset
+    end))
+    table.insert(iconListeners, input.InputChanged:Connect(function(i)
+        if not held then return end
+        -- A finger is followed by its own touch, so a second finger moving the camera doesn't matter.
+        if held.UserInputType == Enum.UserInputType.Touch and i ~= held then return end
+        if held.UserInputType ~= Enum.UserInputType.Touch and i.UserInputType ~= Enum.UserInputType.MouseMovement then return end
+        local dx, dy = i.Position.X - from.X, i.Position.Y - from.Y
+        if not moved and dx * dx + dy * dy < 64 then return end -- a tap is never perfectly still
+        moved = true
+        local screen, half = workspace.CurrentCamera.ViewportSize, holder.AbsoluteSize
+        local mx, my = math.max(half.X / 2, 10), math.max(half.Y / 2, 10)
+        holder.Position = UDim2.new(0, math.clamp(x0 + dx, mx, math.max(screen.X - mx, mx)), 0, math.clamp(y0 + dy, my, math.max(screen.Y - my, my)))
+    end))
+    table.insert(iconListeners, input.InputEnded:Connect(function(i)
+        if not held or i ~= held and i.UserInputType ~= Enum.UserInputType.MouseButton1 then return end
+        if moved then draggedAt = os.clock() end
+        held = nil
+    end))
+end)
+if not canDrag then warn("[Planner] the icon can't be dragged: " .. tostring(dragError)) end
 window:OnDestroy(shutDown)
 local tab = window:Tab({ Title = "Defense", Icon = "shield" })
 -- Switch positions are remembered in the executor's workspace folder, one "name=on" line each.
